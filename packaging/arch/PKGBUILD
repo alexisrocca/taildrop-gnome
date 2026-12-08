@@ -1,0 +1,19 @@
+# Maintainer: Alexis Rocca <https://github.com/alexisrocca>
+pkgname=taildrop-gnome
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Interfaz de Taildrop para GNOME: enviá y recibí archivos por Tailscale como en macOS"
+arch=('any')
+url="https://github.com/alexisrocca/taildrop-gnome"
+license=('MIT')
+depends=('tailscale' 'python' 'python-gobject' 'gtk4' 'libadwaita' 'libnotify')
+optdepends=('python-nautilus: menú «Enviar con Taildrop…» en Nautilus')
+makedepends=('git')
+source=("git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+package() {
+  cd "$pkgname"
+  make install PREFIX=/usr DESTDIR="$pkgdir"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

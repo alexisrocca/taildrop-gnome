@@ -1,0 +1,13 @@
+[Unit]
+Description=Taildrop: recibir archivos en la carpeta de Descargas
+Documentation=https://github.com/alexisrocca/taildrop-gnome
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@BINDIR@/taildrop-receive
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

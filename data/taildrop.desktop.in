@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Taildrop
+GenericName=Envío de archivos
+Comment=Enviá archivos a tus dispositivos de Tailscale
+Exec=@BINDIR@/taildrop %F
+Icon=taildrop
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=tailscale;airdrop;send;share;enviar;compartir;
+StartupWMClass=io.github.alexisrocca.Taildrop

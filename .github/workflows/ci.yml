@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Python syntax
+        run: python -m py_compile src/taildrop src/taildrop-receive nautilus/taildrop.py
+
+      - name: Ruff
+        run: |
+          pip install ruff
+          ruff check --select E,F,W,B --ignore E501 src/taildrop src/taildrop-receive nautilus/taildrop.py
+
+      - name: ShellCheck
+        run: shellcheck install.sh
+
+      - name: Desktop entry
+        run: |
+          sudo apt-get install -y --no-install-recommends desktop-file-utils
+          sed 's|@BINDIR@|/usr/bin|g' data/taildrop.desktop.in > taildrop.desktop
+          desktop-file-validate taildrop.desktop
+
+      - name: make install (staged)
+        run: |
+          make install PREFIX=/usr DESTDIR="$PWD/stage"
+          find stage -type f | sort

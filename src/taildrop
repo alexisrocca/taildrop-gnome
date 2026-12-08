@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Taildrop: elegí archivos y mandalos a otro dispositivo de tu tailnet.
+
+Uso: taildrop [ARCHIVOS...]
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+__version__ = "1.0.0"
+
+APP_ID = "io.github.alexisrocca.Taildrop"
+PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}".replace(".", ",")
+        n /= 1000
+
+
+def tailscale(*args):
+    r = subprocess.run(["tailscale", *args], capture_output=True, text=True, timeout=10)
+    return r.returncode, r.stdout, r.stderr
+
+
+DEMO_DEVICES = [
+    {"ip": "100.64.0.2", "name": "macbook-pro", "os": "macos", "online": True, "note": ""},
+    {"ip": "100.64.0.3", "name": "iphone", "os": "ios", "online": True, "note": ""},
+    {"ip": "100.64.0.4", "name": "homelab", "os": "linux", "online": True, "note": ""},
+    {"ip": "100.64.0.5", "name": "oficina-pc", "os": "windows", "online": False,
+     "note": "offline; last seen 13h0m0s ago"},
+]
+
+
+def load_devices():
+    """Devuelve (lista de dispositivos, error). Solo los que aceptan Taildrop."""
+    if os.environ.get("TAILDROP_DEMO"):
+        return DEMO_DEVICES, None
+    try:
+        rc, out, err = tailscale("file", "cp", "--targets")
+    except Exception as e:  # noqa: BLE001
+        return [], str(e)
+    if rc != 0:
+        return [], clean_err(err) or "No se pudo consultar Tailscale"
+    targets = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            targets[parts[0]] = parts[2] if len(parts) > 2 else ""
+
+    info = {}
+    try:
+        rc, out, _ = tailscale("status", "--json")
+        if rc == 0:
+            for p in (json.loads(out).get("Peer") or {}).values():
+                for ip in p.get("TailscaleIPs") or []:
+                    info[ip] = p
+    except Exception:  # noqa: BLE001
+        pass
+
+    devices = []
+    for ip, note in targets.items():
+        p = info.get(ip, {})
+        name = (p.get("DNSName") or "").split(".")[0] or p.get("HostName") or ip
+        online = p.get("Online", not note.startswith("offline"))
+        devices.append({
+            "ip": ip,
+            "name": name,
+            "os": (p.get("OS") or "").lower(),
+            "online": bool(online),
+            "note": note,
+        })
+    devices.sort(key=lambda d: (not d["online"], d["name"].lower()))
+    return devices, None
+
+
+def clean_err(text):
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("Warning: client version")]
+    return "\n".join(lines).strip()
+
+
+def os_icon(os_name):
+    return {
+        "ios": "phone-symbolic",
+        "android": "phone-symbolic",
+        "macos": "laptop-symbolic",
+        "windows": "computer-symbolic",
+        "linux": "computer-symbolic",
+    }.get(os_name, "network-server-symbolic")
+
+
+def os_label(os_name):
+    return {"ios": "iPhone / iPad", "macos": "Mac", "windows": "Windows",
+            "linux": "Linux", "android": "Android"}.get(os_name, os_name or "Dispositivo")
+
+
+def offline_label(note):
+    m = re.search(r"last seen (.+?) ago", note)
+    if not m:
+        return "Sin conexión"
+    t = m.group(1)
+    h = re.search(r"(\d+)h", t)
+    d_min = re.search(r"(\d+)m", t)
+    if h:
+        hours = int(h.group(1))
+        if hours >= 48:
+            return f"Sin conexión · hace {hours // 24} días"
+        return f"Sin conexión · hace {hours} h"
+    if d_min:
+        return f"Sin conexión · hace {d_min.group(1)} min"
+    return "Sin conexión"
+
+
+class DeviceRow(Adw.ActionRow):
+    def __init__(self, dev, on_send):
+        super().__init__()
+        self.dev = dev
+        self.set_title(GLib.markup_escape_text(dev["name"]))
+        self.add_prefix(Gtk.Image.new_from_icon_name(os_icon(dev["os"])))
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_valign(Gtk.Align.CENTER)
+
+        send = Gtk.Button(label="Enviar", valign=Gtk.Align.CENTER)
+        send.add_css_class("pill")
+        send.add_css_class("suggested-action")
+        send.connect("clicked", lambda *_: on_send(self))
+        self.stack.add_named(send, "send")
+
+        self.progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=120)
+        self.stack.add_named(self.progress, "progress")
+
+        done = Gtk.Image.new_from_icon_name("object-select-symbolic")
+        done.add_css_class("success")
+        self.stack.add_named(done, "done")
+
+        fail = Gtk.Image.new_from_icon_name("dialog-error-symbolic")
+        fail.add_css_class("error")
+        self.stack.add_named(fail, "fail")
+
+        self.add_suffix(self.stack)
+        self.set_activatable_widget(send)
+        self.busy = False
+        self.update(dev)
+
+    def update(self, dev):
+        self.dev = dev
+        if not self.busy:
+            sub = os_label(dev["os"]) + (" · En línea" if dev["online"] else "")
+            if not dev["online"]:
+                sub = offline_label(dev["note"])
+            self.set_subtitle(sub)
+        self.set_sensitive(dev["online"] or self.busy)
+        if not self.busy and self.stack.get_visible_child_name() != "done":
+            self.stack.set_visible_child_name("send")
+
+
+class TaildropWindow(Adw.ApplicationWindow):
+    def __init__(self, app, files):
+        super().__init__(application=app, title="Taildrop", default_width=440, default_height=560)
+        self.files = []
+        self.rows = {}
+
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        add_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Agregar archivos")
+        add_btn.connect("clicked", self.pick_files)
+        header.pack_start(add_btn)
+        view.add_top_bar(header)
+
+        page = Adw.PreferencesPage()
+
+        # --- archivos ---
+        self.files_group = Adw.PreferencesGroup()
+        self.files_row = Adw.ActionRow()
+        self.files_icon = Gtk.Image.new_from_icon_name("folder-documents-symbolic")
+        self.files_icon.set_pixel_size(32)
+        self.files_row.add_prefix(self.files_icon)
+        clear = Gtk.Button(icon_name="edit-clear-symbolic", valign=Gtk.Align.CENTER,
+                           tooltip_text="Quitar archivos")
+        clear.add_css_class("flat")
+        clear.connect("clicked", lambda *_: self.set_files([]))
+        self.clear_btn = clear
+        self.files_row.add_suffix(clear)
+        self.files_group.add(self.files_row)
+
+        self.empty = Adw.StatusPage(
+            icon_name="document-send-symbolic",
+            title="Soltá archivos acá",
+            description="O tocá «Elegir archivos» para mandarlos a otro dispositivo de tu tailnet.",
+        )
+        self.empty.add_css_class("compact")
+        pick = Gtk.Button(label="Elegir archivos", halign=Gtk.Align.CENTER)
+        pick.add_css_class("pill")
+        pick.connect("clicked", self.pick_files)
+        self.empty.set_child(pick)
+
+        # --- dispositivos ---
+        self.dev_group = Adw.PreferencesGroup(title="Mis dispositivos")
+        self.off_group = Adw.PreferencesGroup(title="Sin conexión")
+        self.error_row = Adw.ActionRow(title="Tailscale no responde")
+        self.error_row.add_css_class("error")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(self.empty)
+        page.add(self.files_group)
+        page.add(self.dev_group)
+        page.add(self.off_group)
+        box.append(page)
+        page.set_vexpand(True)
+
+        view.set_content(box)
+        self.toasts.set_child(view)
+        self.set_content(self.toasts)
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self.on_drop)
+        self.add_controller(drop)
+
+        self.set_files(files)
+        self.refresh()
+        GLib.timeout_add_seconds(5, self.refresh)
+
+    # ---------- archivos ----------
+    def set_files(self, paths):
+        seen, files = set(), []
+        for p in paths:
+            p = os.path.abspath(p)
+            if p not in seen and os.path.isfile(p):
+                seen.add(p)
+                files.append(p)
+        self.files = files
+        has = bool(files)
+        self.empty.set_visible(not has)
+        self.files_group.set_visible(has)
+        if has:
+            total = sum(os.path.getsize(f) for f in files)
+            if len(files) == 1:
+                title = os.path.basename(files[0])
+                ctype, _ = Gio.content_type_guess(files[0], None)
+                icon = Gio.content_type_get_symbolic_icon(ctype)
+                self.files_icon.set_from_gicon(icon)
+            else:
+                title = f"{len(files)} archivos"
+                self.files_icon.set_from_icon_name("folder-documents-symbolic")
+            self.files_row.set_title(GLib.markup_escape_text(title))
+            self.files_row.set_subtitle(human_size(total))
+        for row in self.rows.values():
+            if row.stack.get_visible_child_name() in ("done", "fail"):
+                row.stack.set_visible_child_name("send")
+
+    def add_files(self, paths):
+        dirs = [p for p in paths if os.path.isdir(p)]
+        if dirs:
+            self.toast("Las carpetas no se pueden mandar con Taildrop; comprimilas primero.")
+        self.set_files(self.files + [p for p in paths if os.path.isfile(p)])
+
+    def on_drop(self, _target, value, *_):
+        self.add_files([f.get_path() for f in value.get_files() if f.get_path()])
+        return True
+
+    def pick_files(self, *_):
+        dialog = Gtk.FileDialog(title="Elegí archivos para enviar")
+        dialog.open_multiple(self, None, self.on_picked)
+
+    def on_picked(self, dialog, result):
+        try:
+            files = dialog.open_multiple_finish(result)
+        except GLib.Error:
+            return
+        self.add_files([files.get_item(i).get_path() for i in range(files.get_n_items())])
+
+    # ---------- dispositivos ----------
+    def refresh(self):
+        threading.Thread(target=lambda: GLib.idle_add(self.apply_devices, *load_devices()),
+                         daemon=True).start()
+        return GLib.SOURCE_CONTINUE
+
+    def apply_devices(self, devices, error):
+        if error:
+            self.error_row.set_subtitle(GLib.markup_escape_text(error))
+            if self.error_row.get_parent() is None:
+                self.dev_group.add(self.error_row)
+            return GLib.SOURCE_REMOVE
+        if self.error_row.get_parent() is not None:
+            self.dev_group.remove(self.error_row)
+
+        current = {d["ip"]: d for d in devices}
+        for ip in list(self.rows):
+            if ip not in current and not self.rows[ip].busy:
+                row = self.rows.pop(ip)
+                grp = row.get_ancestor(Adw.PreferencesGroup)
+                if grp is not None:
+                    grp.remove(row)
+        for d in devices:
+            row = self.rows.get(d["ip"])
+            target = self.dev_group if (d["online"] or (row and row.busy)) else self.off_group
+            if row is None:
+                row = DeviceRow(d, self.send_to)
+                self.rows[d["ip"]] = row
+                target.add(row)
+            else:
+                grp = row.get_ancestor(Adw.PreferencesGroup)
+                if grp is not target:
+                    grp.remove(row)
+                    target.add(row)
+                row.update(d)
+        has_off = any(not d["online"] for d in devices)
+        self.off_group.set_visible(has_off)
+        if not any(d["online"] for d in devices):
+            self.dev_group.set_description("Ningún dispositivo está en línea ahora.")
+        else:
+            self.dev_group.set_description(None)
+        return GLib.SOURCE_REMOVE
+
+    # ---------- envío ----------
+    def send_to(self, row):
+        if not self.files:
+            self.pick_files()
+            return
+        if row.busy:
+            return
+        row.busy = True
+        row.stack.set_visible_child_name("progress")
+        row.progress.set_fraction(0)
+        n = len(self.files)
+        row.set_subtitle("Enviando " + (os.path.basename(self.files[0]) if n == 1 else f"{n} archivos") + "…")
+        files = list(self.files)
+        threading.Thread(target=self._send_worker, args=(row, files), daemon=True).start()
+        GLib.timeout_add(120, self._pulse, row)
+
+    def _pulse(self, row):
+        if not row.busy:
+            return GLib.SOURCE_REMOVE
+        if getattr(row, "has_pct", False) is False:
+            row.progress.pulse()
+        return GLib.SOURCE_CONTINUE
+
+    def _send_worker(self, row, files):
+        cmd = ["tailscale", "file", "cp", "--update-interval=200ms", *files, row.dev["ip"] + ":"]
+        row.has_pct = False
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except Exception as e:  # noqa: BLE001
+            GLib.idle_add(self._send_done, row, False, str(e))
+            return
+        buf, log = b"", []
+        while True:
+            chunk = proc.stderr.read1(4096)
+            if not chunk:
+                break
+            buf += chunk
+            *parts, buf = re.split(rb"[\r\n]", buf)
+            for p in parts:
+                line = p.decode(errors="replace")
+                log.append(line)
+                m = PCT_RE.search(line)
+                if m:
+                    row.has_pct = True
+                    GLib.idle_add(row.progress.set_fraction, min(float(m.group(1)) / 100, 1.0))
+        log.append(buf.decode(errors="replace"))
+        rc = proc.wait()
+        msg = clean_err("\n".join(ln for ln in log if not PCT_RE.search(ln)))
+        GLib.idle_add(self._send_done, row, rc == 0, msg)
+
+    def _send_done(self, row, ok, msg):
+        row.busy = False
+        name = row.dev["name"]
+        if ok:
+            row.stack.set_visible_child_name("done")
+            row.set_subtitle("Enviado")
+            self.toast(f"Enviado a {name}")
+        else:
+            row.stack.set_visible_child_name("fail")
+            row.set_subtitle(GLib.markup_escape_text((msg or "Error al enviar").splitlines()[-1]))
+            self.toast(f"No se pudo enviar a {name}")
+        return GLib.SOURCE_REMOVE
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=3))
+
+
+class TaildropApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.NON_UNIQUE)
+
+    def do_activate(self):
+        TaildropWindow(self, []).present()
+
+    def do_open(self, files, _n, _hint):
+        TaildropWindow(self, [f.get_path() for f in files if f.get_path()]).present()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-v", "--version"):
+        print(f"taildrop {__version__}")
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0)
+    GLib.set_application_name("Taildrop")
+    sys.exit(TaildropApp().run(sys.argv))
